@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
 from iopath.common.file_io import g_pathmgr
+from sam3.device import get_device, setup_backend
 from sam3.model.decoder import (
     TransformerDecoder,
     TransformerDecoderLayer,
@@ -45,17 +46,9 @@ from sam3.model.vl_combiner import SAM3VLBackbone
 from sam3.sam.transformer import RoPEAttention
 
 
-# Setup TensorFloat-32 for Ampere GPUs if available
-def _setup_tf32() -> None:
-    """Enable TensorFloat-32 for Ampere GPUs if available."""
-    if torch.cuda.is_available():
-        device_props = torch.cuda.get_device_properties(0)
-        if device_props.major >= 8:
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-
-
-_setup_tf32()
+# Apply per-backend performance settings once at import: TF32 on Ampere+ CUDA,
+# the CPU fallback shim on MPS.
+setup_backend()
 
 
 def _create_position_encoding(precompute_resolution=None):
@@ -572,9 +565,16 @@ def _load_checkpoint(model, checkpoint_path):
 
 
 def _setup_device_and_mode(model, device, eval_mode):
-    """Setup model device and evaluation mode."""
-    if device == "cuda":
-        model = model.cuda()
+    """Setup model device and evaluation mode.
+
+    Moves the model to any device, not just CUDA — a bare `.cuda()` would
+    silently leave the model on the CPU when `device` is "mps".
+    """
+    device = get_device(device)
+    # Always move, CPU included. Submodules build lookup tables during
+    # construction, so a model asked for on the CPU can still be holding
+    # accelerator tensors; skipping the move leaves those stranded.
+    model = model.to(device)
     if eval_mode:
         model.eval()
     return model
@@ -582,7 +582,7 @@ def _setup_device_and_mode(model, device, eval_mode):
 
 def build_sam3_image_model(
     bpe_path=None,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     eval_mode=True,
     checkpoint_path=None,
     load_from_HF=True,
@@ -598,7 +598,8 @@ def build_sam3_image_model(
 
     Args:
         bpe_path: Path to the BPE tokenizer vocabulary
-        device: Device to load the model on ('cuda' or 'cpu')
+        device: Device to load the model on ('mps', 'cuda' or 'cpu').
+            None (the default) auto-detects: MPS → CUDA → CPU.
         eval_mode: Whether to set the model to evaluation mode
         checkpoint_path: Optional path to model checkpoint
         enable_segmentation: Whether to enable segmentation head
@@ -717,7 +718,7 @@ def build_sam3_video_model(
     geo_encoder_use_img_cross_attn: bool = True,
     strict_state_dict_loading: bool = True,
     apply_temporal_disambiguation: bool = True,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     compile=False,
 ) -> Sam3VideoInferenceWithInstanceInteractivity:
     """
@@ -846,7 +847,7 @@ def build_sam3_video_model(
         if unexpected_keys:
             print(f"Unexpected keys: {unexpected_keys}")
 
-    model.to(device=device)
+    model.to(device=get_device(device))
     return model
 
 
@@ -865,7 +866,7 @@ def build_pruned_sam3_image_model(
     checkpoint_path,
     pruning_config=None,
     bpe_path=None,
-    device="cuda" if torch.cuda.is_available() else "cpu",
+    device=None,
     eval_mode=True,
     enable_segmentation=True,
     skip_blocks=None,

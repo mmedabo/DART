@@ -1,8 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
 
-"""Pipelined video processors for SAM3.
+"""Video processors for SAM3.
 
-Three pipeline implementations:
+``SequentialVideoProcessor`` runs anywhere (MPS, CUDA, CPU) and is the only
+option on Apple Silicon: the three pipelined processors below are built on CUDA
+streams, events and graph capture, none of which Metal exposes. They raise a
+clear error if constructed on a non-CUDA device.
+
+Three CUDA-only pipeline implementations:
 
 1. ``PipelinedVideoProcessor`` — Uses two TRT backbone instances with separate
    CUDA streams for ping-pong double-buffering.  Requires TRT backbone engine.
@@ -47,6 +52,8 @@ import cv2
 import numpy as np
 import torch
 from torch import Tensor
+
+from sam3.device import assert_cuda, autocast, synchronize
 
 
 def _preprocess_frame(
@@ -100,6 +107,133 @@ def _clone_backbone_out(bb_out: Dict) -> Dict:
 
 
 # ---------------------------------------------------------------------------
+# SequentialVideoProcessor (any device — the macOS/MPS path)
+# ---------------------------------------------------------------------------
+
+
+class SequentialVideoProcessor:
+    """Frame-at-a-time video processing that runs on any device.
+
+    Every other processor in this module overlaps the backbone with enc-dec
+    using CUDA streams, events and graph capture. None of that has an MPS
+    equivalent: Metal has no user-visible stream API, so there is nothing to
+    overlap against and no way to express the dependency. This processor runs
+    backbone → enc-dec → postprocess in order, which is what MPS can do.
+
+    Throughput is therefore ``backbone + enc_dec + postprocess`` per frame
+    rather than the ``max(...)`` the CUDA pipelines achieve — expect roughly
+    25-35% fewer FPS than a CUDA card of equivalent raw speed, on top of the
+    hardware difference.
+
+    Args:
+        predictor: An initialized ``Sam3MultiClassPredictorFast`` with
+            ``set_classes()`` already called.
+    """
+
+    def __init__(self, predictor):
+        self.predictor = predictor
+        self.device = predictor.device
+        self.resolution = predictor.resolution
+
+        # Loads the backbone (and TRT engines where they apply). Safe on MPS:
+        # compile_mode is None there, so this just resolves `_backbone_fn`.
+        predictor._ensure_compiled()
+
+        if predictor._backbone_fn is None:
+            raise ValueError("Predictor backbone not initialized")
+
+    @torch.inference_mode()
+    def process_video(
+        self,
+        video_path: str,
+        confidence_threshold: float = 0.3,
+        nms_threshold: float = 0.7,
+        per_class_nms: bool = True,
+        callback: Optional[Callable] = None,
+        max_frames: int = 0,
+    ) -> Dict:
+        """Process a video sequentially.
+
+        Args:
+            video_path: Path to input video file.
+            confidence_threshold: Minimum detection score.
+            nms_threshold: NMS IoU threshold.
+            per_class_nms: Per-class (True) or cross-class (False) NMS.
+            callback: Optional ``fn(frame_idx, results, frame_bgr)``
+                called for each processed frame.
+            max_frames: Stop after this many frames (0 = process all).
+
+        Returns:
+            Stats dict with timing information.
+        """
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Cannot open video: {video_path}")
+
+        fps_in = cap.get(cv2.CAP_PROP_FPS)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        w_in = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h_in = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if max_frames > 0:
+            total = min(total, max_frames)
+        print(
+            f"Video: {video_path} ({w_in}x{h_in} @ {fps_in:.1f} FPS, "
+            f"{total} frames)"
+        )
+
+        backbone_fn = self.predictor._backbone_fn
+        use_fp16 = self.predictor.use_fp16
+        frame_times = []
+
+        synchronize(self.device)
+        t_start = time.perf_counter()
+        frame_idx = 0
+
+        try:
+            while max_frames <= 0 or frame_idx < max_frames:
+                ret, frame_bgr = cap.read()
+                if not ret:
+                    break
+
+                synchronize(self.device)
+                t0 = time.perf_counter()
+
+                tensor, orig_h, orig_w = _preprocess_frame(
+                    frame_bgr, self.resolution, self.predictor.transform,
+                    self.device,
+                )
+
+                with autocast(self.device, enabled=use_fp16):
+                    bb_out = backbone_fn(tensor)
+
+                results = self.predictor.predict(
+                    {
+                        "backbone_out": bb_out,
+                        "original_height": orig_h,
+                        "original_width": orig_w,
+                    },
+                    confidence_threshold=confidence_threshold,
+                    nms_threshold=nms_threshold,
+                    per_class_nms=per_class_nms,
+                )
+
+                synchronize(self.device)
+                frame_times.append((time.perf_counter() - t0) * 1000)
+
+                if callback is not None:
+                    callback(frame_idx, results, frame_bgr)
+
+                frame_idx += 1
+        finally:
+            cap.release()
+
+        if not frame_times:
+            return {"total_frames": 0, "elapsed_s": 0, "fps": 0}
+
+        return _compute_stats(frame_times, t_start)
+
+
+# ---------------------------------------------------------------------------
 # PipelinedVideoProcessor (TRT backbone, double-buffered)
 # ---------------------------------------------------------------------------
 
@@ -125,6 +259,11 @@ class PipelinedVideoProcessor:
     ):
         from sam3.trt.trt_backbone import TRTBackbone
 
+        assert_cuda(
+            "PipelinedVideoProcessor (dual TRT engines on CUDA streams)",
+            getattr(predictor, "device", None),
+        )
+        # On MPS use SequentialVideoProcessor instead.
         self.predictor = predictor
         self.device = predictor.device
         self.resolution = predictor.resolution
@@ -318,6 +457,11 @@ class CompiledVideoProcessor:
     """
 
     def __init__(self, predictor):
+        assert_cuda(
+            "CompiledVideoProcessor (a dedicated CUDA stream for the backbone)",
+            getattr(predictor, "device", None),
+        )
+        # On MPS use SequentialVideoProcessor instead.
         self.predictor = predictor
         self.device = predictor.device
         self.resolution = predictor.resolution
@@ -581,6 +725,11 @@ class SplitBackboneVideoProcessor:
         compile_mode: Optional[str] = "default",
         cuda_graphs: bool = False,
     ):
+        assert_cuda(
+            "SplitBackboneVideoProcessor (CUDA streams and graph capture)",
+            getattr(predictor, "device", None),
+        )
+        # On MPS use SequentialVideoProcessor instead.
         self.predictor = predictor
         self.device = predictor.device
         self.resolution = predictor.resolution
@@ -939,6 +1088,11 @@ class TRTSplitPipelinedVideoProcessor:
     """
 
     def __init__(self, predictor, split_backbone):
+        assert_cuda(
+            "TRTSplitPipelinedVideoProcessor (TensorRT on CUDA streams)",
+            getattr(predictor, "device", None),
+        )
+        # On MPS use SequentialVideoProcessor instead.
         self.predictor = predictor
         self.device = predictor.device
         self.resolution = predictor.resolution

@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 from torch.nn.modules.batchnorm import _BatchNorm
 
-from .triton_rms_norm import TritonRMSNorm2dFunc
+from .triton_rms_norm import rms_norm_2d
 from ..utils import build_kwargs_from_config
 
 __all__ = ["LayerNorm2d", "TritonRMSNorm2d", "build_norm", "reset_bn", "set_norm_eps"]
@@ -21,7 +21,7 @@ class LayerNorm2d(nn.LayerNorm):
 
 class TritonRMSNorm2d(nn.LayerNorm):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return TritonRMSNorm2dFunc.apply(x, self.weight, self.bias, self.eps)
+        return rms_norm_2d(x, self.weight, self.bias, self.eps)
 
 
 # register normalization function here

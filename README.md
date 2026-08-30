@@ -15,6 +15,7 @@ Distilled student backbones and pre-built weights are available on
 
 - [DARTF: Detect Anything in Real Time Faster](dartf/)
 - [Installation](#installation)
+- [Running on macOS](#running-on-macos)
 - [Quick Start](#quick-start)
 - [Single-Image Detection](#single-image-detection)
 - [Video Inference](#video-inference)
@@ -37,15 +38,55 @@ Distilled student backbones and pre-built weights are available on
 
 ## Installation
 
-Tested on Windows 11, RTX 4080 16 GB. All commands use bash syntax.
+DART runs on Apple Silicon (Metal/MPS), NVIDIA GPUs (CUDA) and CPU. The device
+is auto-detected in the order **MPS → CUDA → CPU**; override it with
+`--device` or the `DART_DEVICE` environment variable.
+
+Benchmarks in this README were measured on Windows 11 with an RTX 4080 16 GB.
+All commands use bash syntax.
 
 | Package | Version |
 |---------|---------|
-| Python | 3.11+ |
-| torch | 2.7.0+ (CUDA 12.6+) |
+| Python | 3.11+ (arm64 build on Apple Silicon) |
+| torch | 2.7.0+ |
 | torchvision | 0.22.0+ |
-| tensorrt | 10.9.0+ (optional, for TRT export) |
 | numpy | < 2.0 |
+| tensorrt | 10.9.0+ (optional, NVIDIA only) |
+
+### macOS (Apple Silicon)
+
+```bash
+# 1. Create an environment. Use an arm64 Python — Miniforge, or python.org's
+#    universal2 build. A Rosetta/x86 Python cannot reach the GPU at all.
+conda create -n dart python=3.11 -y
+conda activate dart
+
+# 2. Install PyTorch. The default macOS wheels already include MPS.
+pip install torch torchvision
+
+# 3. Install DART. TensorRT, Triton and decord are skipped automatically
+#    on macOS — see "Running on macOS" below for what that costs you.
+pip install -e .
+
+# 4. Verify the environment (checks arm64, MPS, and every fallback)
+python scripts/check_mac_env.py --run-smoke-test
+
+# 5. Optional: exercise the full model on MPS with no checkpoint needed
+python scripts/validate_mac_port.py --imgsz 224
+```
+
+Then run detection — no engine building, no export step:
+
+```bash
+python demo_multiclass.py --image x.jpg \
+    --classes person car bicycle dog \
+    --fast --detection-only -o x_annotated.jpg
+
+python demo_video.py --video input.mp4 \
+    --classes person car bicycle --output output.mp4
+```
+
+### Linux / Windows with an NVIDIA GPU
 
 ```bash
 # 1. Create a conda environment
@@ -56,7 +97,7 @@ conda activate dartsam3
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 
 # 3. Install TensorRT (optional — only needed for TRT engine export/inference)
-pip install tensorrt
+pip install -e ".[tensorrt]"
 
 # 4. Install DART (installs all other dependencies automatically)
 pip install -e .
@@ -64,13 +105,14 @@ pip install -e .
 
 > **Windows note:** Always prefix Python commands with `PYTHONIOENCODING=utf-8`
 > on Windows. TRT, torch, and the detection scripts print Unicode characters
-> that the default Windows console encoding (cp1252) cannot handle.
+> that the default Windows console encoding (cp1252) cannot handle. This is not
+> needed on macOS or Linux, where the default encoding is already UTF-8.
 
 ### Files needed
 
 | File | Description | How to get |
 |------|-------------|------------|
-| `sam3.pt` | SAM3 checkpoint | Auto-downloads from HuggingFace on first run |
+| `sam3.pt` | SAM3 checkpoint | Auto-downloads from HuggingFace on first run. `facebook/sam3` is **gated**: accept the terms on the model page and `hf auth login`, or you will get a 403 `GatedRepoError`. |
 | Student weights | Distilled backbones (RepViT, TinyViT, EfficientViT) | [HuggingFace](https://huggingface.co/mehmetkeremturkcan/DART) |
 | `x.jpg` | Test image | Any image |
 | `input.mp4` | Test video | Any video |
@@ -79,13 +121,107 @@ pip install -e .
 
 ---
 
+## Running on macOS
+
+Everything in DART's detection and tracking path runs on Apple Silicon. What
+does *not* run is the NVIDIA-specific acceleration layer, because no macOS
+equivalent exists:
+
+| Feature | macOS | Why | What DART does instead |
+|---------|-------|-----|------------------------|
+| TensorRT engines (`--trt`, `--trt-enc-dec`) | ✗ | NVIDIA ships no macOS build | Runs the PyTorch backbone on MPS |
+| `torch.compile` (`--compile`) | ✗ | The inductor GPU backend targets CUDA | Runs eagerly |
+| CUDA graphs (`--cuda-graphs`) | ✗ | No Metal equivalent | Runs eagerly |
+| Pipelined video (`--split-backbone`) | ✗ | Metal exposes no stream API to overlap against | `SequentialVideoProcessor`, frame at a time |
+| Triton kernels (RMSNorm, focal loss, EDT) | ✗ | Triton has no macOS wheels | PyTorch / OpenCV fallbacks, verified equivalent |
+| decord video decoding | ✗ | No arm64 wheel, won't build from source | OpenCV `VideoCapture` |
+| bfloat16 autocast | ✗ | Incomplete MPS support | float16 autocast |
+
+You do not need to pass any flags for this. `demo_video.py` detects a non-CUDA
+device, prints a note for any CUDA-only flag you passed, and falls back to the
+sequential path. Constructing a CUDA-only class directly raises an error that
+names the feature and the alternative rather than failing inside a kernel launch.
+
+### Measured performance
+
+Single image, ViT-H, 3 classes, `--fast --detection-only`, on an M-series
+MacBook Air (fanless):
+
+| Resolution | Device | Backbone | Predict | Total |
+|-----------:|--------|---------:|--------:|------:|
+| 672px | MPS | 492 ms | 194 ms | **687 ms** (~1.5 FPS) |
+| 672px | CPU | 1995 ms | 474 ms | 2469 ms |
+
+MPS is **3.6× faster than CPU** at this resolution. Two caveats worth knowing:
+
+* **The GPU only pays off once there is enough work.** At 224px the same
+  comparison puts MPS *behind* the CPU — kernel-launch overhead dominates when
+  the tensors are small. Judge throughput at the resolution you actually intend
+  to run.
+* **Structural gap to CUDA.** The pipelined CUDA path overlaps the backbone with
+  enc-dec, so its per-frame cost is `max(backbone, enc_dec)`. The sequential
+  path costs `backbone + enc_dec + postprocess`. Expect that on top of the raw
+  hardware difference.
+
+At 1008px the ViT-H backbone dominates, so prefer a smaller `--imgsz` (must be
+divisible by 14 — e.g. 672 or 504) or one of the distilled student backbones for
+interactive use.
+
+### Accuracy on MPS
+
+float16 autocast on Metal matches the CPU float32 reference. On the same image
+and weights, MPS and CPU detections agree to within **1 pixel of box coordinates
+and 0.001 of score** across every detection. Backbone features over the full
+841M-parameter model agree to within 0.01% of their mean magnitude.
+
+You can reproduce both checks yourself — the second needs no checkpoint, so it
+works even without access to the gated `facebook/sam3` repo:
+
+```bash
+python scripts/validate_mac_port.py --imgsz 224
+```
+
+**Choosing a device explicitly:**
+
+```bash
+python demo_multiclass.py --image x.jpg --classes person --device cpu
+DART_DEVICE=cpu python demo_multiclass.py --image x.jpg --classes person
+```
+
+**If MPS is unavailable,** run `python scripts/check_mac_env.py`. The usual
+cause is a Python interpreter running under Rosetta: `python -c "import
+platform; print(platform.machine())"` must print `arm64`, not `x86_64`.
+
+A few operations still lack Metal kernels. DART sets
+`PYTORCH_ENABLE_MPS_FALLBACK=1` on import so those fall back to the CPU rather
+than crashing. If you import `torch` before `sam3`, export it yourself first:
+
+```bash
+export PYTORCH_ENABLE_MPS_FALLBACK=1
+```
+
 ## Quick Start
+
+### On macOS, or anywhere without TensorRT
+
+Nothing to build — the checkpoint auto-downloads on first run:
+
+```bash
+python demo_multiclass.py --image x.jpg \
+    --classes person car bicycle dog \
+    --fast --detection-only -o x_annotated.jpg
+```
+
+The TensorRT steps below are for NVIDIA GPUs. Skip to
+[Single-Image Detection](#single-image-detection) if you are on a Mac.
+
+### On NVIDIA: build engines for maximum throughput
 
 Three backbone options from high quality to high speed. All start from
 `sam3.pt` (auto-downloads on first run) and share the same encoder-decoder
 engine.
 
-### Step 1: Build the shared encoder-decoder engine (one-time)
+#### Step 1: Build the shared encoder-decoder engine (one-time)
 
 ```bash
 python -m sam3.trt.export_enc_dec --checkpoint sam3.pt \
@@ -94,7 +230,7 @@ python -m sam3.trt.build_engine --onnx enc_dec.onnx \
     --output enc_dec_fp16.engine --fp16 --mixed-precision none
 ```
 
-### Step 2: Build a backbone engine
+#### Step 2: Build a backbone engine
 
 Pick one (or build all three — they coexist):
 
@@ -114,7 +250,7 @@ PYTHONIOENCODING=utf-8 python scripts/export_student_trt.py \
     --models repvit_m2_3
 ```
 
-### Step 3: Run detection
+#### Step 3: Run detection
 
 ```bash
 # ViT-H full
@@ -168,12 +304,12 @@ python demo_video.py --video input.mp4 --coco \
 ### `demo_multiclass.py`
 
 ```bash
-# Basic (batched FP16)
+# Basic (batched FP16) — works on MPS, CUDA and CPU
 python demo_multiclass.py \
     --image x.jpg --classes person car bicycle dog \
     --checkpoint sam3.pt --fast --detection-only
 
-# With torch.compile + TRT enc-dec + pruning
+# With torch.compile + TRT enc-dec + pruning (CUDA only)
 python demo_multiclass.py \
     --image x.jpg --classes person car bicycle dog \
     --checkpoint sam3.pt --fast --detection-only \
@@ -181,7 +317,7 @@ python demo_multiclass.py \
     --trt-enc-dec enc_dec_fp16.engine \
     --imgsz 1008 --warmup 3
 
-# Full TRT (backbone + enc-dec)
+# Full TRT (backbone + enc-dec) (CUDA only)
 python demo_multiclass.py --image x.jpg --classes person car bicycle dog \
     --trt hf_backbone_1008_fp16.engine --trt-enc-dec enc_dec_fp16.engine \
     --checkpoint sam3.pt --fast --detection-only -o x_annotated.jpg
@@ -200,9 +336,10 @@ python demo_multiclass.py --benchmark --classes person car bicycle dog
 | `--checkpoint` | None | Model checkpoint (auto-downloads if omitted) |
 | `--fast` | off | Batched + FP16 + presence early-exit |
 | `--detection-only` | off | Skip mask generation (boxes + scores only) |
-| `--compile MODE` | None | `default`, `reduce-overhead`, or `max-autotune` |
-| `--trt ENGINE` | None | TRT backbone engine |
-| `--trt-enc-dec ENGINE` | None | TRT enc-dec engine |
+| `--device` | auto | `mps`, `cuda` or `cpu` (auto: MPS → CUDA → CPU) |
+| `--compile MODE` | None | `default`, `reduce-overhead`, or `max-autotune` (CUDA only) |
+| `--trt ENGINE` | None | TRT backbone engine (CUDA only) |
+| `--trt-enc-dec ENGINE` | None | TRT enc-dec engine (CUDA only) |
 | `--trt-max-classes` | 4 | Max classes the enc-dec engine was built for |
 | `--imgsz` | 1008 | Input resolution (divisible by 14) |
 | `--confidence` | 0.3 | Detection confidence threshold |
@@ -219,6 +356,17 @@ python demo_multiclass.py --benchmark --classes person car bicycle dog
 
 ### `demo_video.py`
 
+On macOS (or any non-CUDA machine) — no engines, no flags:
+
+```bash
+python demo_video.py \
+    --video input.mp4 \
+    --classes person car bicycle \
+    --imgsz 1008 -o output.mp4
+```
+
+On NVIDIA, with prebuilt engines:
+
 ```bash
 python demo_video.py \
     --video input.mp4 \
@@ -229,9 +377,11 @@ python demo_video.py \
     --imgsz 1008 -o output.mp4
 ```
 
-The video pipeline automatically uses inter-frame pipelining: the backbone for
-frame $t{+}1$ runs on a separate CUDA stream while the encoder-decoder processes
-frame $t$, reducing per-frame latency to `max(backbone, enc-dec)`.
+On CUDA the pipeline uses inter-frame pipelining: the backbone for frame
+$t{+}1$ runs on a separate CUDA stream while the encoder-decoder processes
+frame $t$, reducing per-frame latency to `max(backbone, enc-dec)`. Metal has no
+stream API, so on MPS the frames run sequentially — see
+[Running on macOS](#running-on-macos).
 
 ### Key flags
 
@@ -240,9 +390,10 @@ frame $t$, reducing per-frame latency to `max(backbone, enc-dec)`.
 | `--video` | required | Input video |
 | `--classes` | car pedestrian bicycle | Target class names |
 | `--coco` | off | Use all 80 COCO classes |
-| `--compile MODE` | None | torch.compile mode |
-| `--trt ENGINE` | None | TRT backbone engine |
-| `--trt-enc-dec ENGINE` | None | TRT enc-dec engine |
+| `--device` | auto | `mps`, `cuda` or `cpu` (auto: MPS → CUDA → CPU) |
+| `--compile MODE` | None | torch.compile mode (CUDA only) |
+| `--trt ENGINE` | None | TRT backbone engine (CUDA only) |
+| `--trt-enc-dec ENGINE` | None | TRT enc-dec engine (CUDA only) |
 | `--imgsz` | 1008 | Resolution (divisible by 14) |
 | `--output` | None | Output video file |
 | `--display` | off | Live preview window |
@@ -281,6 +432,12 @@ class label smoothing, score EMA, duplicate track suppression.
 ---
 
 ## TensorRT Export
+
+> **NVIDIA only.** TensorRT has no macOS build, so nothing in this section runs
+> on a Mac — and nothing here is required to use DART. On Apple Silicon the
+> PyTorch backbone runs on MPS with no export step; see
+> [Running on macOS](#running-on-macos). Install the export toolchain with
+> `pip install -e ".[tensorrt]"`.
 
 The pipeline uses two separate TRT FP16 engines that communicate via GPU tensors:
 
@@ -710,6 +867,8 @@ python scripts/bisect_blocks_fp32.py --onnx backbone.onnx --checkpoint sam3.pt
 | `demo_multiclass.py` | Single-image detection (all modes) |
 | `demo_video.py` | Video inference with pipelining + tracking |
 | `demo_efficientsam3.py` | EfficientSAM3 demo with lightweight backbones |
+| `scripts/check_mac_env.py` | Verify an Apple Silicon setup (arm64, MPS, fallbacks) |
+| `scripts/validate_mac_port.py` | Exercise the full model on MPS vs CPU (no checkpoint required) |
 
 ### Export and build
 
@@ -753,11 +912,60 @@ python scripts/bisect_blocks_fp32.py --onnx backbone.onnx --checkpoint sam3.pt
 
 ## Troubleshooting
 
-### `PYTHONIOENCODING=utf-8`
+### `PYTHONIOENCODING=utf-8` (Windows only)
 
 TRT, torch, and the detection scripts print Unicode characters (arrows, emoji)
 that the default Windows console encoding (cp1252) can't encode. Always set
 `PYTHONIOENCODING=utf-8` on Windows for **all** scripts, not just export scripts.
+macOS and Linux already default to UTF-8, so this is unnecessary there.
+
+### macOS: `ModuleNotFoundError: No module named 'triton'` / `'decord'` / `'tensorrt'`
+
+None of these have macOS builds, and DART does not require any of them — every
+call site has a fallback. If you see one of these as a hard import error,
+something is importing the module directly; run `python scripts/check_mac_env.py`
+and open an issue with its output.
+
+### `GatedRepoError` / 403 downloading the checkpoint
+
+```
+Cannot access gated repo for url https://huggingface.co/facebook/sam3/...
+Access to model facebook/sam3 is restricted and you are not in the authorized list.
+```
+
+`facebook/sam3` is gated by Meta, and being logged in is not the same as being
+authorized. Visit https://huggingface.co/facebook/sam3, request access, and wait
+for approval. Then `hf auth login` if you have not already.
+
+Nothing in DART can work around this. Meanwhile,
+`python scripts/validate_mac_port.py` exercises the full model with random
+weights and needs no checkpoint, so you can verify your setup while waiting.
+
+### macOS: MPS is not being used
+
+Run `python scripts/check_mac_env.py`. The most common cause is a Python
+interpreter running under Rosetta — `platform.machine()` must report `arm64`.
+Recreate the environment with an arm64 Python (Miniforge or a python.org
+universal2 build). The second most common cause is macOS older than 12.3, which
+predates the MPS backend.
+
+### macOS: `NotImplementedError: the operator ... is not currently implemented for the MPS device`
+
+A Metal kernel is missing for that op. DART sets `PYTORCH_ENABLE_MPS_FALLBACK=1`
+when `sam3` is imported so these fall back to the CPU, but PyTorch reads that
+variable when it loads. If you `import torch` before `sam3`, set it in the shell
+first:
+
+```bash
+export PYTORCH_ENABLE_MPS_FALLBACK=1
+```
+
+### macOS: out of memory / the system becomes unresponsive
+
+Apple Silicon shares one pool of memory between CPU and GPU, so a 1008px ViT-H
+forward pass competes with everything else running. Lower `--imgsz` (it must be
+divisible by 14 — 672 and 504 work well), cut the number of classes, or use a
+distilled student backbone via `--efficient-backbone`.
 
 ### torch.compile warmup takes 60–120 s
 

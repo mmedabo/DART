@@ -39,7 +39,10 @@ class TRTEncoderDecoder:
     ):
         if trt is None:
             raise ImportError(
-                "tensorrt is required. Install with: pip install tensorrt"
+                "tensorrt is required for this path. NVIDIA publishes no macOS "
+                "build of TensorRT, so on Apple Silicon drop the --trt / "
+                "--trt-enc-dec flags and run the PyTorch backbone on MPS. "
+                "On Linux/Windows with an NVIDIA GPU: pip install tensorrt"
             )
 
         self.device = torch.device(device)

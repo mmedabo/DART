@@ -47,7 +47,10 @@ class TRTBackbone:
     ):
         if trt is None:
             raise ImportError(
-                "tensorrt is required. Install with: pip install tensorrt"
+                "tensorrt is required for this path. NVIDIA publishes no macOS "
+                "build of TensorRT, so on Apple Silicon drop the --trt / "
+                "--trt-enc-dec flags and run the PyTorch backbone on MPS. "
+                "On Linux/Windows with an NVIDIA GPU: pip install tensorrt"
             )
 
         self.device = torch.device(device)
@@ -272,7 +275,10 @@ class TRTSplitBackbone:
         pos_encoding_module=None,
     ):
         if trt is None:
-            raise ImportError("tensorrt is required")
+            raise ImportError(
+                "tensorrt is required for this path and has no macOS build; "
+                "use the PyTorch backbone on MPS instead."
+            )
 
         self.device = torch.device(device)
 
@@ -482,7 +488,10 @@ class TRTTrunk:
 
     def __init__(self, engine_path: str, device: str = "cuda"):
         if trt is None:
-            raise ImportError("tensorrt is required")
+            raise ImportError(
+                "tensorrt is required for this path and has no macOS build; "
+                "use the PyTorch backbone on MPS instead."
+            )
 
         self.device = torch.device(device)
 

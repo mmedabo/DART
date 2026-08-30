@@ -48,6 +48,7 @@ from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from sam3.device import empty_cache, get_device, synchronize
 from sam3.coco_classes import COCO_CLASSES
 from sam3.model_builder import build_sam3_image_model
 from sam3.efficient_backbone import build_efficientsam3_model
@@ -238,7 +239,7 @@ def evaluate_config(
             tqdm.write(f"    SKIP {img_path}: {e}")
             continue
 
-        torch.cuda.synchronize()
+        synchronize(predictor.device)
         t0 = time.perf_counter()
         state = predictor.set_image(image)
         results = predictor.predict(
@@ -247,7 +248,7 @@ def evaluate_config(
             nms_threshold=nms_threshold,
             per_class_nms=True,
         )
-        torch.cuda.synchronize()
+        synchronize(predictor.device)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         total_ms += elapsed_ms
 
@@ -331,8 +332,9 @@ def evaluate_config(
     stats["n_images"] = n_images
 
     # Clean up TRT resources
+    eval_device = predictor.device
     del predictor
-    torch.cuda.empty_cache()
+    empty_cache(eval_device)
 
     return stats
 
@@ -383,7 +385,10 @@ def main():
         "--max-dets", type=int, default=300,
         help="Max detections per image to submit (default: 300)",
     )
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--device", default=None,
+        help="mps, cuda or cpu. Default: auto-detect (MPS -> CUDA -> CPU).",
+    )
     parser.add_argument(
         "--student-backbone", type=str, default=None,
         choices=["efficientvit_l1", "efficientvit_l2", "repvit_m2_3", "tiny_vit_21m"],
@@ -412,6 +417,7 @@ def main():
         help="Backbone variant (e.g. b0/b1/b2, m0_9/m1_1/m2_3, 5m/11m/21m)",
     )
     args = parser.parse_args()
+    args.device = get_device(args.device)
 
     # Load COCO annotations
     print(f"Loading COCO annotations from {args.ann_file} ...")

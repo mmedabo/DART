@@ -2,11 +2,51 @@
 
 # pyre-unsafe
 
-"""Triton kernel for euclidean distance transform (EDT)"""
+"""Euclidean distance transform (EDT).
 
+Two implementations live here:
+
+* `edt_triton` — the original Triton kernel, used when Triton is installed and
+  the input is on CUDA.
+* `edt_cpu_fallback` — a portable OpenCV/SciPy implementation used everywhere
+  else.
+
+`edt` dispatches between them and is what callers should use. Triton publishes
+no macOS wheels, so on Apple Silicon the fallback is always taken; importing
+this module must therefore never require Triton.
+"""
+
+import numpy as np
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover - platform dependent
+    HAS_TRITON = False
+
+    class _TritonStub:
+        """Keeps the ``@triton.jit`` decorator and ``tl.constexpr`` annotation
+        below importable without Triton.
+
+        The decorated kernel is never *called* on a Triton-less machine — `edt`
+        routes to the fallback — so leaving the function undecorated is enough
+        to let the module import. Attribute access returns an inert placeholder
+        because Python evaluates the `horizontal: tl.constexpr` annotation at
+        definition time.
+        """
+
+        @staticmethod
+        def jit(fn):
+            return fn
+
+        def __getattr__(self, name):
+            return _TritonStub
+
+    triton = _TritonStub()  # type: ignore[assignment]
+    tl = _TritonStub()  # type: ignore[assignment]
 
 """
 Disclaimer: This implementation is not meant to be extremely efficient. A CUDA kernel would likely be more efficient.
@@ -114,6 +154,52 @@ def edt_kernel(inputs_ptr, outputs_ptr, v, z, height, width, horizontal: tl.cons
         d = q - r
         old_value = tl.load(inputs_ptr + block_start + (r * stride))
         tl.store(outputs_ptr + block_start + (q * stride), old_value + d * d)
+
+
+def edt_cpu_fallback(data: torch.Tensor) -> torch.Tensor:
+    """Portable EDT for devices without Triton (Apple Silicon / MPS, CPU).
+
+    Matches `edt_triton` semantics: input is a (B, H, W) boolean batch and the
+    output is the L2 distance from each True pixel to the nearest False pixel,
+    equivalent to a batched ``cv2.distanceTransform(img, cv2.DIST_L2, 0)``.
+
+    The transform runs on the CPU via OpenCV (SciPy if OpenCV is missing) and
+    the result is moved back to the input device. This costs a device sync, but
+    the EDT is only used for interactive click sampling, not in the detection
+    hot path.
+    """
+    assert data.dim() == 3, f"expected (B, H, W), got {tuple(data.shape)}"
+
+    device = data.device
+    arrays = data.detach().to("cpu").numpy().astype(np.uint8)
+
+    try:
+        import cv2
+
+        out = np.stack(
+            [cv2.distanceTransform(img, cv2.DIST_L2, 0) for img in arrays]
+        ).astype(np.float32)
+    except ImportError:
+        from scipy import ndimage
+
+        # distance_transform_edt measures distance to the nearest zero, which is
+        # the same quantity cv2.distanceTransform returns.
+        out = np.stack(
+            [ndimage.distance_transform_edt(img) for img in arrays]
+        ).astype(np.float32)
+
+    return torch.from_numpy(out).to(device)
+
+
+def edt(data: torch.Tensor) -> torch.Tensor:
+    """Euclidean distance transform, dispatched to the best available backend.
+
+    Uses the Triton kernel for CUDA tensors when Triton is installed, and the
+    OpenCV fallback otherwise (always the case on macOS).
+    """
+    if HAS_TRITON and data.is_cuda:
+        return edt_triton(data)
+    return edt_cpu_fallback(data)
 
 
 def edt_triton(data: torch.Tensor):

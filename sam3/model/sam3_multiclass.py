@@ -22,7 +22,7 @@ Compute comparison (for N classes):
 Usage:
     from sam3.model.sam3_multiclass import Sam3MultiClassPredictor
 
-    predictor = Sam3MultiClassPredictor(model, device="cuda")
+    predictor = Sam3MultiClassPredictor(model)  # device auto-detected
     predictor.set_classes(["car", "pedestrian", "bicycle"])
 
     state = predictor.set_image(image)
@@ -40,6 +40,7 @@ from typing import Dict, List, Optional, Union
 import numpy as np
 import PIL
 import torch
+from sam3.device import get_device
 from torchvision.ops import batched_nms as _batched_nms, nms as _nms
 from torchvision.transforms import v2
 
@@ -59,7 +60,7 @@ class Sam3MultiClassPredictor:
         self,
         model,
         resolution: int = 1008,
-        device: str = "cuda",
+        device: Optional[str] = None,
         detection_only: bool = False,
     ):
         """
@@ -72,7 +73,7 @@ class Sam3MultiClassPredictor:
         """
         self.model = model
         self.resolution = resolution
-        self.device = device
+        self.device = get_device(device)
         self.detection_only = detection_only
 
         self.transform = v2.Compose(

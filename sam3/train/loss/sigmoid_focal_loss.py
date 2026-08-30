@@ -2,12 +2,44 @@
 
 # pyre-unsafe
 
-"""Triton kernel for faster and memory efficient sigmoid focal loss"""
+"""Triton kernel for faster and memory efficient sigmoid focal loss.
+
+Triton ships no macOS wheels, so on Apple Silicon this module falls back to a
+pure-PyTorch implementation. The fallback is mathematically identical but
+materialises intermediates, so it uses more memory than the fused kernel; that
+matters for training, not for the inference paths DART runs on a Mac.
+"""
 
 import torch
-import triton
-import triton.language as tl
-from torch._inductor.runtime.triton_helpers import libdevice
+import torch.nn.functional as F
+
+try:
+    import triton
+    import triton.language as tl
+    from torch._inductor.runtime.triton_helpers import libdevice
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover - platform dependent
+    HAS_TRITON = False
+
+    class _TritonStub:
+        """Lets the ``@triton.jit`` kernels below import without Triton.
+
+        Attribute access returns an inert placeholder so the ``BLOCK_SIZE:
+        tl.constexpr`` annotations, which Python evaluates at definition time,
+        resolve. The kernels are never called without Triton.
+        """
+
+        @staticmethod
+        def jit(fn):
+            return fn
+
+        def __getattr__(self, name):
+            return _TritonStub
+
+    triton = _TritonStub()  # type: ignore[assignment]
+    tl = _TritonStub()  # type: ignore[assignment]
+    libdevice = _TritonStub()  # type: ignore[assignment]
 
 """
 
@@ -259,7 +291,33 @@ class SigmoidFocalLoss(torch.autograd.Function):
         return grad_inputs.view(input_shape), None, None, None
 
 
-triton_sigmoid_focal_loss = SigmoidFocalLoss.apply
+def _sigmoid_focal_loss_torch(inputs, targets, alpha=0.25, gamma=2):
+    """Reference sigmoid focal loss in plain PyTorch (no reduction).
+
+    Used wherever the Triton kernel is unavailable — notably macOS. Autograd
+    handles the backward pass, so no manual gradient is needed.
+    """
+    prob = inputs.sigmoid()
+    ce_loss = F.binary_cross_entropy_with_logits(
+        inputs, targets.to(inputs.dtype), reduction="none"
+    )
+    p_t = prob * targets + (1 - prob) * (1 - targets)
+    loss = ce_loss * ((1 - p_t) ** gamma)
+    if alpha >= 0:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+    return loss.float()
+
+
+def _sigmoid_focal_loss_reduce_torch(inputs, targets, alpha=0.25, gamma=2):
+    """Sum-reduced counterpart of `_sigmoid_focal_loss_torch`."""
+    return _sigmoid_focal_loss_torch(inputs, targets, alpha, gamma).sum()
+
+
+if HAS_TRITON:
+    triton_sigmoid_focal_loss = SigmoidFocalLoss.apply
+else:
+    triton_sigmoid_focal_loss = _sigmoid_focal_loss_torch
 
 
 class SigmoidFocalLossReduced(torch.autograd.Function):
@@ -320,4 +378,7 @@ class SigmoidFocalLossReduced(torch.autograd.Function):
         return grad_inputs.view(input_shape), None, None, None
 
 
-triton_sigmoid_focal_loss_reduce = SigmoidFocalLossReduced.apply
+if HAS_TRITON:
+    triton_sigmoid_focal_loss_reduce = SigmoidFocalLossReduced.apply
+else:
+    triton_sigmoid_focal_loss_reduce = _sigmoid_focal_loss_reduce_torch
