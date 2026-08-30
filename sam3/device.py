@@ -55,6 +55,7 @@ __all__ = [
     "no_autocast",
     "supports_fp16",
     "supports_bf16",
+    "module_device",
     "to_device",
     "device_name",
     "describe_device",
@@ -335,6 +336,26 @@ def autocast(
 # --------------------------------------------------------------------------- #
 # Placement
 # --------------------------------------------------------------------------- #
+
+
+def module_device(module, default: str = "cpu") -> torch.device:
+    """The device a module's own tensors live on.
+
+    Use this — never `get_device()` — when a module builds a cache or lookup
+    table for its own use. `get_device()` answers "what accelerator should DART
+    use?", which is a *global* question; a submodule must follow the model it
+    belongs to. Asking the global question inside a module strands its caches on
+    the auto-detected accelerator when the caller requested a different device,
+    producing "expected all tensors to be on the same device" at forward time.
+
+    Falls back to `default` (CPU) when the module holds no tensors yet, since
+    that is where a freshly constructed module's parameters are.
+    """
+    for tensor in module.parameters():
+        return tensor.device
+    for tensor in module.buffers():
+        return tensor.device
+    return torch.device(default)
 
 
 def to_device(obj, spec: DeviceLike = None, non_blocking: bool = False):

@@ -67,7 +67,7 @@ def build_model(imgsz, device):
     return model
 
 
-def run_once(model, device, imgsz, seed=0):
+def run_once(model, device, imgsz, seed=0, warmup=True):
     """Run one detection pass. Returns (results, backbone features, seconds).
 
     The backbone features are what the cross-check compares. With random
@@ -97,6 +97,13 @@ def run_once(model, device, imgsz, seed=0):
     generator = torch.Generator().manual_seed(seed)
     array = torch.randint(0, 256, (imgsz, imgsz, 3), generator=generator, dtype=torch.uint8)
     image = Image.fromarray(array.numpy(), mode="RGB")
+
+    # Metal compiles shaders on first dispatch, so an untimed warmup is the
+    # difference between measuring the model and measuring compilation.
+    if warmup:
+        warm_state = predictor.set_image(image)
+        predictor.predict(warm_state, confidence_threshold=0.0, nms_threshold=1.0)
+        synchronize(device)
 
     synchronize(device)
     t0 = time.perf_counter()
@@ -159,6 +166,12 @@ def main():
              f"Use 224 on a low-memory machine.",
     )
     parser.add_argument(
+        "--device", type=str, default=None,
+        help="Force a device (mps, cuda, cpu) instead of auto-detecting. Use "
+             "this to check that an explicitly requested device is honoured "
+             "everywhere, not just the auto-detected one.",
+    )
+    parser.add_argument(
         "--skip-cpu-check", action="store_true",
         help="Skip the CPU cross-check. Faster, but does not verify MPS numerics.",
     )
@@ -177,7 +190,7 @@ def main():
     print("DART macOS port validation (random weights, no checkpoint)")
     print("=" * 62)
 
-    device = get_device()
+    device = get_device(args.device)
     print(f"\n{describe_device(device)}")
     print(f"Resolution: {args.imgsz}px\n")
 
@@ -191,6 +204,22 @@ def main():
     except Exception as exc:
         print(f"\nFAILED to build the model: {type(exc).__name__}: {exc}")
         raise
+
+    # Every tensor must sit on the requested device. Submodules that build
+    # caches from a *global* device lookup rather than their own placement
+    # strand them on the auto-detected accelerator, which surfaces later as
+    # "expected all tensors to be on the same device" inside the encoder.
+    stray = {
+        str(t.device)
+        for t in list(model.parameters()) + list(model.buffers())
+        if t.device.type != device.split(":")[0]
+    }
+    if stray:
+        print(f"  PROBLEM: model holds tensors on {sorted(stray)}, "
+              f"but {device} was requested")
+        print("\nResult: FAILED")
+        return 1
+    print(f"  All parameters and buffers are on {device}")
 
     print(f"\nStep 2: forward pass on {device}")
     results, features, elapsed = run_once(model, device, args.imgsz)
@@ -258,7 +287,13 @@ def main():
         print(f"  Within tolerance — {device} fp16 tracks the CPU reference")
 
         speedup = cpu_elapsed / max(elapsed, 1e-6)
-        print(f"  {device} is {speedup:.1f}x faster than CPU here")
+        print(f"  {device} is {speedup:.1f}x faster than CPU at {args.imgsz}px")
+        if speedup < 1.5 and args.imgsz < 500:
+            print(
+                f"  (At {args.imgsz}px there is too little work for the GPU to "
+                f"pay off — kernel-launch overhead dominates. Re-run with "
+                f"--imgsz 672 for a representative number.)"
+            )
 
     print("\n" + "=" * 62)
     print("Result: PASSED — the macOS port works end to end.")

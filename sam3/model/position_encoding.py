@@ -7,7 +7,7 @@ from typing import Optional
 
 import torch
 from torch import nn
-from sam3.device import get_device
+from sam3.device import module_device
 
 
 class PositionEmbeddingSine(nn.Module):
@@ -58,7 +58,9 @@ class PositionEmbeddingSine(nn.Module):
                 (vit_size // 2, vit_size // 2),  # FPN 0.5x -> 36
             ]
             for size in precompute_sizes:
-                tensors = torch.zeros((1, 1) + size, device=get_device())
+                # Build on whatever device this module already lives on;
+                # `_setup_device_and_mode` moves the registered buffers later.
+                tensors = torch.zeros((1, 1) + size, device=module_device(self))
                 self.forward(tensors)
                 buf = self.cache[size].clone().detach()
                 self.register_buffer(
@@ -85,8 +87,7 @@ class PositionEmbeddingSine(nn.Module):
             buf_name = f"pos_{size[0]}x{size[1]}"
             if getattr(self, buf_name, None) is not None:
                 continue  # Already precomputed
-            buf = next(self.buffers(), None)
-            device = buf.device if buf is not None else get_device()
+            device = module_device(self)
             dummy = torch.zeros((1, 1) + size, device=device)
             self.forward(dummy)
             buf = self.cache[size].clone().detach()

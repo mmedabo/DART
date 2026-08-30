@@ -8,7 +8,6 @@ from typing import Tuple, Type
 
 import torch
 import torch.nn.functional as F
-from sam3.device import get_device, normalize_device
 from sam3.sam.rope import apply_rotary_enc, apply_rotary_enc_real, compute_axial_cis
 from torch import nn, Tensor
 
@@ -297,11 +296,13 @@ class RoPEAttention(Attention):
         self.compute_cis = partial(
             compute_axial_cis, dim=self.internal_dim // self.num_heads, theta=rope_theta
         )
-        # RoPE tables are built on the accelerator when there is one so they
-        # do not have to be copied on every forward.
-        device = normalize_device(get_device())
+        # `freqs_cis` is a plain attribute, not a registered buffer, so
+        # `model.to(device)` will NOT move it. Build it on the CPU and let
+        # `forward` migrate it to match the input; building it on a globally
+        # auto-detected accelerator here would strand it there whenever the
+        # caller asked for a different device.
         self.freqs_cis = self.compute_cis(
-            end_x=feat_sizes[0], end_y=feat_sizes[1], device=device
+            end_x=feat_sizes[0], end_y=feat_sizes[1], device=torch.device("cpu")
         )
         if self.use_rope_real:
             self.freqs_cis_real = self.freqs_cis.real
@@ -323,10 +324,18 @@ class RoPEAttention(Attention):
 
         # Apply rotary position encoding
         w = h = math.sqrt(q.shape[-2])
+        # Rebuild on a shape change, and follow the input's device. The device
+        # check matters because `freqs_cis` is a plain attribute that `.to()`
+        # does not move, so it can outlive a change of device on its own.
         if self.freqs_cis.shape[0] != q.shape[-2]:
             self.freqs_cis = self.compute_cis(end_x=w, end_y=h, device=q.device)
             self.freqs_cis_real = self.freqs_cis.real
             self.freqs_cis_imag = self.freqs_cis.imag
+        elif self.freqs_cis.device != q.device:
+            self.freqs_cis = self.freqs_cis.to(q.device)
+            if self.use_rope_real:
+                self.freqs_cis_real = self.freqs_cis.real
+                self.freqs_cis_imag = self.freqs_cis.imag
         if q.shape[-2] != k.shape[-2]:
             assert self.rope_k_repeat
 

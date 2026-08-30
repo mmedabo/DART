@@ -567,12 +567,14 @@ def _load_checkpoint(model, checkpoint_path):
 def _setup_device_and_mode(model, device, eval_mode):
     """Setup model device and evaluation mode.
 
-    Moves the model to any accelerator, not just CUDA — a bare `.cuda()` would
+    Moves the model to any device, not just CUDA — a bare `.cuda()` would
     silently leave the model on the CPU when `device` is "mps".
     """
     device = get_device(device)
-    if device != "cpu":
-        model = model.to(device)
+    # Always move, CPU included. Submodules build lookup tables during
+    # construction, so a model asked for on the CPU can still be holding
+    # accelerator tensors; skipping the move leaves those stranded.
+    model = model.to(device)
     if eval_mode:
         model.eval()
     return model

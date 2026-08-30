@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
-from sam3.device import disable_autocast, get_device
+from sam3.device import disable_autocast
 from sam3.sam.transformer import RoPEAttention
 from torch import nn, Tensor
 from torchvision.ops.roi_align import RoIAlign
@@ -275,8 +275,10 @@ class TransformerDecoder(nn.Module):
 
             if resolution is not None and stride is not None:
                 feat_size = resolution // stride
+                # Plain attribute, so `model.to(device)` will not move it;
+                # `_get_rpb_matrix` rebuilds it to match the input's device.
                 coords_h, coords_w = self._get_coords(
-                    feat_size, feat_size, device=get_device()
+                    feat_size, feat_size, device=torch.device("cpu")
                 )
                 self.compilable_cord_cache = (coords_h, coords_w)
                 self.compilable_stored_size = (feat_size, feat_size)
@@ -330,7 +332,13 @@ class TransformerDecoder(nn.Module):
         H, W = feat_size
         boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1)
         bs, num_queries, _ = boxes_xyxy.shape
-        if self.compilable_cord_cache is None:
+        # Rebuild when absent or when the cached coordinates sit on a different
+        # device than the input — the cache is a plain tuple attribute that
+        # `.to()` cannot migrate.
+        if (
+            self.compilable_cord_cache is None
+            or self.compilable_cord_cache[0].device != reference_boxes.device
+        ):
             self.compilable_cord_cache = self._get_coords(H, W, reference_boxes.device)
             self.compilable_stored_size = (H, W)
 
@@ -343,7 +351,8 @@ class TransformerDecoder(nn.Module):
         else:
             # cache miss, will create compilation issue
             # In case we're not compiling, we'll still rely on the dict-based cache
-            if feat_size not in self.coord_cache:
+            cached = self.coord_cache.get(feat_size)
+            if cached is None or cached[0].device != reference_boxes.device:
                 self.coord_cache[feat_size] = self._get_coords(
                     H, W, reference_boxes.device
                 )
