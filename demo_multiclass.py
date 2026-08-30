@@ -33,12 +33,13 @@ import argparse
 import os
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+from sam3.device import describe_device, get_device, synchronize
 from sam3.model_builder import build_sam3_image_model, load_pruned_config, build_pruned_sam3_image_model
 from sam3.model.sam3_multiclass import Sam3MultiClassPredictor
 from sam3.model.sam3_multiclass_fast import Sam3MultiClassPredictorFast
@@ -150,7 +151,7 @@ def run_multiclass_inference(
     class_names: List[str],
     confidence_threshold: float = 0.3,
     nms_threshold: float = 0.7,
-    device: str = "cuda",
+    device: Optional[str] = None,
     checkpoint_path: str = None,
     fast: bool = False,
     compile_mode: str = None,
@@ -173,6 +174,9 @@ def run_multiclass_inference(
     mask_blocks: list = None,
 ):
     """Run multi-class detection + segmentation on a single image."""
+
+    device = get_device(device)
+    print(describe_device(device))
 
     if imgsz % 14 != 0:
         raise ValueError(
@@ -303,37 +307,32 @@ def run_multiclass_inference(
             _state = predictor.set_image(image)
             predictor.predict(_state, confidence_threshold=confidence_threshold,
                               nms_threshold=nms_threshold)
-        if device == "cuda":
-            torch.cuda.synchronize()
+        synchronize(device)
         print(f"  Warmup done")
 
     # Timed backbone pass (with CUDA sync for accurate timing)
-    if device == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
     t0 = time.perf_counter()
     state = predictor.set_image(image)
-    if device == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
     t_backbone = time.perf_counter() - t0
     print(f"  Backbone encoding took {t_backbone*1000:.1f}ms")
 
     # Fine-grained profiling of set_image components
-    if device == "cuda" and hasattr(predictor, '_profile_set_image'):
+    if device != "cpu" and hasattr(predictor, '_profile_set_image'):
         print("  --- set_image breakdown ---")
         for label, ms in predictor._profile_set_image(image):
             print(f"    {label}: {ms:.1f}ms")
 
     # Timed prediction pass
-    if device == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
     t0 = time.perf_counter()
     results = predictor.predict(
         state,
         confidence_threshold=confidence_threshold,
         nms_threshold=nms_threshold,
     )
-    if device == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
     t_predict = time.perf_counter() - t0
     print(f"  Prediction took {t_predict*1000:.1f}ms")
 
@@ -372,7 +371,7 @@ def run_multiclass_inference(
 
 def run_benchmark(
     class_names: List[str],
-    device: str = "cuda",
+    device: Optional[str] = None,
     checkpoint_path: str = None,
     compile_mode: str = None,
     generic_prompt: str = "object",
@@ -382,6 +381,9 @@ def run_benchmark(
     efficient_model: str = None,
 ):
     """Benchmark: per-prompt vs sequential vs batched vs shared-encoder vs single-pass."""
+
+    device = get_device(device)
+    print(describe_device(device))
 
     if efficient_backbone:
         print(f"Loading EfficientSAM3 ({efficient_backbone} {efficient_model}) on {device}...")
@@ -424,14 +426,12 @@ def run_benchmark(
         setup_fn()
         for _ in range(num_warmup):
             run_fn()
-        if device == "cuda":
-            torch.cuda.synchronize()
+        synchronize(device)
         times = []
         for _ in range(num_runs):
             t0 = time.perf_counter()
             run_fn()
-            if device == "cuda":
-                torch.cuda.synchronize()
+            synchronize(device)
             times.append(time.perf_counter() - t0)
         avg = sum(times) / len(times) * 1000
         print(f"  {name:45s} {avg:8.1f}ms avg")
@@ -570,9 +570,9 @@ def main():
         help="NMS IoU threshold"
     )
     parser.add_argument(
-        "--device", type=str,
-        default="cuda" if torch.cuda.is_available() else "cpu",
-        help="Device to use"
+        "--device", type=str, default=None,
+        help="Device to use (mps, cuda, cpu). Default: auto-detect, "
+             "preferring MPS on Apple Silicon. Also settable via DART_DEVICE."
     )
     parser.add_argument(
         "--checkpoint", type=str, default=None,

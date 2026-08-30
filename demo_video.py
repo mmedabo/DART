@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Demo: Pipelined video processing with SAM3.
+Demo: video processing with SAM3.
 
-Overlaps backbone(frame N+1) with encoder-decoder(frame N) on separate
+On CUDA, overlaps backbone(frame N+1) with encoder-decoder(frame N) on separate
 CUDA streams for reduced per-frame latency.
 
-Three backbone modes:
+On Apple Silicon (MPS) the pipelined modes are unavailable — Metal exposes no
+stream API to overlap against, and TensorRT has no macOS build — so the demo
+runs the sequential processor with the PyTorch backbone. No extra flags are
+needed: just `--video` and `--classes`.
+
+Backbone modes (CUDA only):
   --trt ENGINE        TRT backbone (fastest, requires FP16 engine)
   --compile MODE      torch.compile backbone (correct accuracy, ~75ms)
   --split-backbone    Split ViT at block 24 for better pipeline balance (~58ms)
@@ -13,6 +18,10 @@ Three backbone modes:
 Optional tracking with ByteTrack (--track) for persistent object IDs.
 
 Usage:
+    # Apple Silicon / any machine without CUDA:
+    python demo_video.py --video input.mp4 \
+        --classes person car bicycle --output output.mp4
+
     # TRT backbone + TRT enc-dec (fastest, if accuracy is acceptable):
     python demo_video.py --video input.mp4 \
         --classes person car bicycle \
@@ -47,6 +56,7 @@ from sam3.model_builder import (
     build_sam3_image_model,
     load_pruned_config,
 )
+from sam3.device import describe_device, get_device, is_cuda, synchronize
 from sam3.efficient_backbone import build_efficientsam3_model
 from sam3.model.sam3_multiclass_fast import Sam3MultiClassPredictorFast
 from demo_multiclass import CLASS_COLOURS
@@ -209,6 +219,11 @@ def main():
         "--text-cache", type=str, default=None, metavar="PATH",
         help="Path to cached text embeddings (.pt).",
     )
+    parser.add_argument(
+        "--device", type=str, default=None,
+        help="Device to use (mps, cuda, cpu). Default: auto-detect, preferring "
+             "MPS on Apple Silicon. Also settable via DART_DEVICE.",
+    )
     # Tracking
     parser.add_argument(
         "--track", action="store_true",
@@ -254,9 +269,31 @@ def main():
         print(f"ERROR: --imgsz must be divisible by 14, got {args.imgsz}")
         sys.exit(1)
 
-    if args.trt is None and args.compile is None and not args.efficient_backbone:
+    device = get_device(args.device)
+    on_cuda = is_cuda(device)
+
+    if on_cuda and args.trt is None and args.compile is None and not args.efficient_backbone:
         print("ERROR: Specify --trt ENGINE or --compile MODE (or both)")
         sys.exit(1)
+
+    # TensorRT, torch.compile's inductor backend and CUDA-graph capture are all
+    # CUDA-only. Rather than fail late inside a kernel launch, drop them here
+    # and fall back to the sequential PyTorch path.
+    if not on_cuda:
+        for flag, value in (
+            ("--trt", args.trt),
+            ("--trt-enc-dec", args.trt_enc_dec),
+            ("--compile", args.compile),
+            ("--split-backbone", args.split_backbone),
+            ("--cuda-graphs", args.cuda_graphs),
+        ):
+            if value:
+                print(f"NOTE: {flag} is CUDA-only and is ignored on {device}.")
+        args.trt = None
+        args.trt_enc_dec = None
+        args.compile = None
+        args.split_backbone = False
+        args.cuda_graphs = False
 
     if args.split_backbone and args.compile is None:
         print("ERROR: --split-backbone requires --compile MODE")
@@ -291,11 +328,19 @@ def main():
             print("ERROR: --mask-blocks is not compatible with --efficient-backbone")
             sys.exit(1)
 
-    device = "cuda"
-    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(describe_device(device))
 
     # --- Determine backbone mode ---
-    if args.efficient_backbone:
+    if not on_cuda:
+        # All pipelined modes need CUDA streams; run frame-at-a-time instead.
+        backbone_mode = "sequential"
+        bb_tag = (
+            f"{args.efficient_backbone}/{args.efficient_model}"
+            if args.efficient_backbone
+            else "ViT-H"
+        )
+        print(f"Backbone: {bb_tag} (PyTorch, sequential)")
+    elif args.efficient_backbone:
         bb_tag = f"{args.efficient_backbone}/{args.efficient_model}"
         if args.trt:
             backbone_mode = "trt"
@@ -398,7 +443,11 @@ def main():
     predictor.set_classes(args.classes, text_cache=args.text_cache)
 
     # --- Create pipeline ---
-    if backbone_mode == "trt":
+    if backbone_mode == "sequential":
+        from sam3.video_pipeline import SequentialVideoProcessor
+
+        pipeline = SequentialVideoProcessor(predictor=predictor)
+    elif backbone_mode == "trt":
         from sam3.video_pipeline import PipelinedVideoProcessor
         pipeline = PipelinedVideoProcessor(
             predictor=predictor,
@@ -444,7 +493,7 @@ def main():
                     bb_out = pipeline._part2_fn(inter, split_block)
                 state["backbone_out"] = bb_out
                 predictor.predict(state, confidence_threshold=0.5)
-        torch.cuda.synchronize()
+        synchronize(device)
         print(f"  Warmup done ({time.perf_counter() - t_warmup:.0f}s)")
     else:
         from sam3.video_pipeline import CompiledVideoProcessor
@@ -462,7 +511,7 @@ def main():
             for _ in range(2):
                 state = predictor.set_image(dummy_img)
                 predictor.predict(state, confidence_threshold=0.5)
-        torch.cuda.synchronize()
+        synchronize(device)
         print(f"  Warmup done ({time.perf_counter() - t_warmup:.0f}s)")
 
         pipeline = CompiledVideoProcessor(predictor=predictor)
@@ -575,7 +624,13 @@ def main():
     print(f"\n{'='*55}")
     print(f"RESULTS")
     print(f"{'='*55}")
-    if args.efficient_backbone:
+    if backbone_mode == "sequential":
+        bb_label = (
+            f"{args.efficient_backbone}/{args.efficient_model}"
+            if args.efficient_backbone
+            else "ViT-H"
+        ) + " (PyTorch, sequential)"
+    elif args.efficient_backbone:
         bb_label = f"{args.efficient_backbone}/{args.efficient_model}"
         if args.compile:
             bb_label += f" + torch.compile({args.compile})"

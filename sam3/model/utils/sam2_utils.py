@@ -11,6 +11,7 @@ from threading import Thread
 
 import numpy as np
 import torch
+from sam3.device import get_device
 from PIL import Image
 from tqdm import tqdm
 
@@ -102,7 +103,7 @@ def load_video_frames(
     img_mean=(0.5, 0.5, 0.5),
     img_std=(0.5, 0.5, 0.5),
     async_loading_frames=False,
-    compute_device=torch.device("cuda"),
+    compute_device=None,
 ):
     """
     Load the video frames from video_path. The frames are resized to image_size as in
@@ -143,7 +144,7 @@ def load_video_frames_from_jpg_images(
     img_mean=(0.5, 0.5, 0.5),
     img_std=(0.5, 0.5, 0.5),
     async_loading_frames=False,
-    compute_device=torch.device("cuda"),
+    compute_device=None,
 ):
     """
     Load the video frames from a directory of JPEG files ("<frame_index>.jpg" format).
@@ -153,6 +154,8 @@ def load_video_frames_from_jpg_images(
 
     You can load a frame asynchronously by setting `async_loading_frames` to `True`.
     """
+    compute_device = get_device(compute_device)
+
     if isinstance(video_path, str) and os.path.isdir(video_path):
         jpg_folder = video_path
     else:
@@ -203,26 +206,86 @@ def load_video_frames_from_jpg_images(
     return images, video_height, video_width
 
 
+def _decode_video(video_path, image_size):
+    """Decode a video file into a list of CHW uint8 tensors.
+
+    Prefers decord, which is faster, and falls back to OpenCV. decord publishes
+    no Apple Silicon wheels, so the OpenCV path is what runs on a Mac; OpenCV is
+    already a core dependency and reads the same containers via FFmpeg.
+
+    Returns:
+        (frames, original_height, original_width) — frames are resized to
+        `image_size` x `image_size`; the returned height/width are the
+        video's original dimensions.
+    """
+    try:
+        import decord
+
+        decord.bridge.set_bridge("torch")
+        video_height, video_width, _ = decord.VideoReader(video_path).next().shape
+        frames = [
+            frame.permute(2, 0, 1)
+            for frame in decord.VideoReader(
+                video_path, width=image_size, height=image_size
+            )
+        ]
+        return frames, video_height, video_width
+    except ImportError:
+        pass
+
+    import cv2
+    import numpy as np
+
+    if isinstance(video_path, bytes):
+        raise NotImplementedError(
+            "Decoding a video from raw bytes requires decord, which has no "
+            "Apple Silicon build. Write the video to a file first, or pass a "
+            "directory of JPEG frames."
+        )
+
+    capture = cv2.VideoCapture(video_path)
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open video file: {video_path}")
+
+    video_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    video_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+
+    frames = []
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            frame = cv2.resize(
+                frame, (image_size, image_size), interpolation=cv2.INTER_LINEAR
+            )
+            # OpenCV decodes BGR; decord yields RGB, so match it.
+            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frames.append(torch.from_numpy(np.ascontiguousarray(frame)).permute(2, 0, 1))
+    finally:
+        capture.release()
+
+    if not frames:
+        raise RuntimeError(f"No frames decoded from video file: {video_path}")
+
+    return frames, video_height, video_width
+
+
 def load_video_frames_from_video_file(
     video_path,
     image_size,
     offload_video_to_cpu,
     img_mean=(0.5, 0.5, 0.5),
     img_std=(0.5, 0.5, 0.5),
-    compute_device=torch.device("cuda"),
+    compute_device=None,
 ):
     """Load the video frames from a video file."""
-    import decord
+    compute_device = get_device(compute_device)
 
     img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
     img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
-    # Get the original video height and width
-    decord.bridge.set_bridge("torch")
-    video_height, video_width, _ = decord.VideoReader(video_path).next().shape
-    # Iterate over all frames in the video
-    images = []
-    for frame in decord.VideoReader(video_path, width=image_size, height=image_size):
-        images.append(frame.permute(2, 0, 1))
+
+    images, video_height, video_width = _decode_video(video_path, image_size)
 
     images = torch.stack(images, dim=0).float() / 255.0
     if not offload_video_to_cpu:

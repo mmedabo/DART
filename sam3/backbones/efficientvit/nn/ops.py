@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sam3.device import no_autocast
+
 from .act import build_act
 from .norm import build_norm
 from ..utils import get_same_padding, list_sum, resize, val2list, val2tuple
@@ -92,7 +94,7 @@ class UpSampleLayer(nn.Module):
         self.factor = None if self.size is not None else factor
         self.align_corners = align_corners
 
-    @torch.autocast(device_type="cuda", enabled=False)
+    @no_autocast
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (self.size is not None and tuple(x.shape[-2:]) == self.size) or self.factor == 1:
             return x
@@ -578,7 +580,7 @@ class LiteMLA(nn.Module):
             act_func=act_func[1],
         )
 
-    @torch.autocast(device_type="cuda", enabled=False)
+    @no_autocast
     def relu_linear_att(self, qkv: torch.Tensor) -> torch.Tensor:
         B, _, H, W = list(qkv.size())
 
@@ -617,7 +619,7 @@ class LiteMLA(nn.Module):
         out = torch.reshape(out, (B, -1, H, W))
         return out
 
-    @torch.autocast(device_type="cuda", enabled=False)
+    @no_autocast
     def relu_quadratic_att(self, qkv: torch.Tensor) -> torch.Tensor:
         B, _, H, W = list(qkv.size())
 

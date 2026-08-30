@@ -16,6 +16,7 @@ from sam3.model.box_ops import box_xywh_to_cxcywh, box_xyxy_to_xywh
 from sam3.model.data_misc import BatchedDatapoint, convert_my_tensors, FindStage
 from sam3.model.geometry_encoders import Prompt
 from sam3.model.io_utils import IMAGE_EXTS, load_resource_as_video_frames
+from sam3.device import autocast
 from sam3.model.sam3_tracker_utils import fill_holes_in_mask_scores
 from sam3.model.sam3_video_base import MaskletConfirmationStatus, Sam3VideoBase
 from sam3.model.utils.misc import copy_data_to_device
@@ -25,6 +26,24 @@ from torchvision.ops import masks_to_boxes
 from tqdm.auto import tqdm
 
 logger = get_logger(__name__)
+
+
+def autocast_bf16(method):
+    """Run a method under reduced precision, picked from the model's device.
+
+    Replaces a hard-coded ``@torch.autocast(device_type="cuda",
+    dtype=torch.bfloat16)``, which is inert off CUDA. The device is read from
+    ``self`` at call time, so the decorator works no matter where the model was
+    later moved. bfloat16 on CUDA, float16 on MPS, full precision on CPU.
+    """
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with autocast(getattr(self, "device", None), prefer_bf16=True):
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class Sam3VideoInference(Sam3VideoBase):
@@ -798,7 +817,7 @@ class Sam3VideoInference(Sam3VideoBase):
         return inference_state
 
     @torch.inference_mode()
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    @autocast_bf16
     def warm_up_compilation(self):
         """
         Warm up the model by running a dummy inference to compile the model. This is
@@ -809,7 +828,10 @@ class Sam3VideoInference(Sam3VideoBase):
         self._warm_up_complete = False
         if self.device.type != "cuda":
             raise RuntimeError(
-                f"The model must be on CUDA for warm-up compilation, got {self.device=}."
+                f"Warm-up compilation requires CUDA, got {self.device=}. "
+                "The inductor backend it warms up is CUDA-only; on Apple "
+                "Silicon build the model with compile=False and run eagerly "
+                "on MPS."
             )
 
         # temporally set to single GPU temporarily for warm-up compilation
@@ -906,7 +928,7 @@ class Sam3VideoInference(Sam3VideoBase):
         )
         return frame_idx, self._postprocess_output(inference_state, out)
 
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    @autocast_bf16
     def forward(self, input: BatchedDatapoint, is_inference: bool = False):
         """This method is only used for benchmark eval (not used in the demo)."""
         # set the model to single GPU for benchmark evaluation (to be compatible with trainer)

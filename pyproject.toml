@@ -15,6 +15,9 @@ authors = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -27,9 +30,6 @@ dependencies = [
     "scipy",
     "opencv-python",
     "pillow",
-    "onnx>=1.20.1",
-    "onnxscript",
-    "onnxslim",
     "tqdm",
     "ftfy==6.1.1",
     "regex",
@@ -41,16 +41,41 @@ dependencies = [
     "transformers",
     "einops",
     "pycocotools",
-    "decord",
     "psutil",
+    # decord publishes no macOS arm64 wheel and fails to build from source there.
+    # sam3.model.utils.sam2_utils falls back to OpenCV, which is already a core
+    # dependency, so video decoding works without it.
+    "decord; sys_platform != 'darwin'",
+    # Triton has no macOS build at all. Every Triton kernel in DART has a
+    # PyTorch or OpenCV fallback, selected at import time.
     "triton-windows; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
+# ONNX export. Only needed to produce .onnx files ahead of a TensorRT build;
+# every `import onnx` in the codebase is inside an export function, so plain
+# inference (including everything that runs on a Mac) does not need these.
+onnx = [
+    "onnx>=1.20.1",
+    "onnxscript",
+    "onnxslim",
+]
+# NVIDIA-only. TensorRT has no macOS build; on Apple Silicon use the PyTorch
+# backbone on MPS instead.
 tensorrt = [
     "tensorrt>=10.9.0",
+    "onnx>=1.20.1",
+    "onnxscript",
+    "onnxslim",
     "onnx_graphsurgeon",
     "polygraphy",
+]
+# Convenience extra for Apple Silicon: everything that actually builds and runs
+# on macOS arm64. Deliberately excludes tensorrt, triton and decord.
+macos = [
+    "scikit-image",
+    "scikit-learn",
+    "matplotlib",
 ]
 eval = [
     "scikit-image",

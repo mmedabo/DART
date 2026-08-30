@@ -33,8 +33,15 @@ from pathlib import Path
 try:
     import tensorrt as trt
 except ImportError:
-    print("ERROR: tensorrt package is required. Install with:")
-    print("  pip install tensorrt")
+    import platform
+
+    print("ERROR: tensorrt is required to build engines.")
+    if platform.system() == "Darwin":
+        print("  TensorRT has no macOS build — engine export and TRT")
+        print("  inference are NVIDIA-only. Run DART on MPS instead:")
+        print("  omit --trt/--trt-enc-dec and use the PyTorch backbone.")
+    else:
+        print("  Install with: pip install tensorrt")
     sys.exit(1)
 
 

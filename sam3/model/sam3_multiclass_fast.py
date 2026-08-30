@@ -66,6 +66,7 @@ from torchvision.transforms import v2
 
 from torchvision.ops import batched_nms as _batched_nms, nms as _nms
 
+from sam3.device import autocast, get_device, supports_fp16, synchronize
 from sam3.model.box_ops import box_cxcywh_to_xyxy
 from sam3.model.data_misc import interpolate
 from sam3.model.model_misc import inverse_sigmoid
@@ -79,7 +80,7 @@ class _TRTModelStub:
     text encoder is bypassed via cached text embeddings.
     """
 
-    def __init__(self, device: str = "cuda", num_feature_levels: int = 1):
+    def __init__(self, device: Optional[str] = None, num_feature_levels: int = 1):
         self.num_feature_levels = num_feature_levels
 
         class _DummyForward:
@@ -142,7 +143,7 @@ class Sam3MultiClassPredictorFast:
         self,
         model,
         resolution: int = 1008,
-        device: str = "cuda",
+        device: Optional[str] = None,
         compile_mode: Optional[str] = None,
         use_fp16: bool = True,
         presence_threshold: float = 0.05,
@@ -160,7 +161,8 @@ class Sam3MultiClassPredictorFast:
         Args:
             model: A Sam3Image model instance (already loaded with weights).
             resolution: Input image resolution (default 1008 to match SAM3).
-            device: Torch device for inference.
+            device: Torch device for inference. None auto-detects
+                (MPS → CUDA → CPU).
             compile_mode: torch.compile mode for encoder/decoder.
                 Options: None (disabled), "default", "reduce-overhead",
                 "max-autotune". None by default.
@@ -211,8 +213,10 @@ class Sam3MultiClassPredictorFast:
 
         self.model = model
         self.resolution = resolution
-        self.device = device
-        self.use_fp16 = use_fp16
+        self.device = get_device(device)
+        # fp16 autocast is a win on CUDA and MPS but a slowdown on CPU, where
+        # half precision is emulated.
+        self.use_fp16 = use_fp16 and supports_fp16(self.device)
         self.presence_threshold = presence_threshold
         self.shared_encoder = shared_encoder
         self.generic_prompt = generic_prompt
@@ -518,7 +522,7 @@ class Sam3MultiClassPredictorFast:
         if self._trt_engine_path is not None:
             state["backbone_out"] = self._backbone_fn(image_tensor)
         else:
-            with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            with autocast(self.device, enabled=self.use_fp16):
                 state["backbone_out"] = self._backbone_fn(image_tensor)
 
         return state
@@ -534,7 +538,7 @@ class Sam3MultiClassPredictorFast:
         results = []
         self._ensure_compiled()
 
-        torch.cuda.synchronize()
+        synchronize(self.device)
         t0 = time.perf_counter()
         if isinstance(image, PIL.Image.Image):
             image = image.resize(
@@ -542,31 +546,31 @@ class Sam3MultiClassPredictorFast:
             )
         results.append(("PIL resize (CPU)", (time.perf_counter() - t0) * 1000))
 
-        torch.cuda.synchronize()
+        synchronize(self.device)
         t0 = time.perf_counter()
         image_tensor = v2.functional.to_image(image)
         results.append(("PIL → tensor (CPU)", (time.perf_counter() - t0) * 1000))
 
-        torch.cuda.synchronize()
+        synchronize(self.device)
         t0 = time.perf_counter()
         image_tensor = image_tensor.to(self.device)
-        torch.cuda.synchronize()
+        synchronize(self.device)
         results.append(("CPU → GPU transfer", (time.perf_counter() - t0) * 1000))
 
-        torch.cuda.synchronize()
+        synchronize(self.device)
         t0 = time.perf_counter()
         image_tensor = self.transform(image_tensor).unsqueeze(0)
-        torch.cuda.synchronize()
+        synchronize(self.device)
         results.append(("Normalize (GPU)", (time.perf_counter() - t0) * 1000))
 
-        torch.cuda.synchronize()
+        synchronize(self.device)
         t0 = time.perf_counter()
         if self._trt_engine_path is not None:
             backbone_out = self._backbone_fn(image_tensor)
         else:
-            with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            with autocast(self.device, enabled=self.use_fp16):
                 backbone_out = self._backbone_fn(image_tensor)
-        torch.cuda.synchronize()
+        synchronize(self.device)
         results.append(("Backbone forward", (time.perf_counter() - t0) * 1000))
 
         return results
@@ -613,7 +617,7 @@ class Sam3MultiClassPredictorFast:
 
         # Single-pass mode: one encoder+decoder+masks pass with cosine scoring
         if self.single_pass:
-            with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            with autocast(self.device, enabled=self.use_fp16):
                 return self._predict_single_pass(
                     backbone_out, img_feats, img_pos_embeds,
                     vis_feat_sizes, img_ids,
@@ -631,7 +635,7 @@ class Sam3MultiClassPredictorFast:
             forward_fn = self._forward_shared_encoder
         else:
             forward_fn = self._forward_batched
-        with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+        with autocast(self.device, enabled=self.use_fp16):
             batched = forward_fn(
                 backbone_out, img_feats, img_pos_embeds,
                 vis_feat_sizes, img_ids,
@@ -1370,7 +1374,7 @@ class Sam3MultiClassPredictorFast:
             boxes_xyxy = box_cxcywh_to_xyxy(boxes_k.float()) * scale
 
             hs_kept = batched["hs_all"][:, class_idx:class_idx+1, keep]
-            with torch.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            with autocast(self.device, enabled=self.use_fp16):
                 seg_out = model.segmentation_head(
                     backbone_feats=backbone_out["backbone_fpn"],
                     obj_queries=hs_kept,

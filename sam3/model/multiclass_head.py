@@ -15,9 +15,11 @@ Can be warm-started from existing DotProductScoring weights.
 """
 
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
+from sam3.device import get_device
 
 
 class MultiClassScoring(nn.Module):
@@ -76,7 +78,7 @@ class MultiClassScoring(nn.Module):
 def precompute_class_embeddings(
     model,
     class_names: list,
-    device: str = "cuda",
+    device: Optional[str] = None,
 ) -> torch.Tensor:
     """Pre-compute per-class mean-pooled text embeddings.
 
@@ -91,6 +93,8 @@ def precompute_class_embeddings(
     Returns:
         (N, d_model) tensor of per-class text embeddings.
     """
+    device = get_device(device)
+
     # Process in chunks to avoid OOM with very large class lists
     chunk_size = 100
     all_pooled = []
@@ -115,7 +119,7 @@ def precompute_class_embeddings(
 def precompute_concat_text(
     model,
     class_names: list,
-    device: str = "cuda",
+    device: Optional[str] = None,
 ):
     """Pre-compute concatenated text for single-pass encoder/decoder.
 
@@ -133,6 +137,7 @@ def precompute_concat_text(
         batched_text: (seq, N, d) — per-class text features (for reference).
         batched_mask: (N, seq) — per-class text mask.
     """
+    device = get_device(device)
     text_out = model.backbone.forward_text(class_names, device=device)
     text_feats = text_out["language_features"]  # (seq, N, d)
     text_mask = text_out["language_mask"]  # (N, seq)

@@ -1,8 +1,40 @@
-import torch
-import triton
-import triton.language as tl
+"""Fused RMSNorm2d.
 
-__all__ = ["TritonRMSNorm2dFunc"]
+Falls back to a PyTorch implementation when Triton is unavailable, which is
+always the case on macOS — Triton publishes no macOS wheels. Importing this
+module must not require Triton, because `sam3.backbones.efficientvit.nn`
+re-exports it eagerly.
+"""
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover - platform dependent
+    HAS_TRITON = False
+
+    class _TritonStub:
+        """Inert stand-in so the ``@triton.jit`` kernels below stay importable.
+
+        Attribute access returns a placeholder because Python evaluates the
+        ``BLOCK_SIZE: tl.constexpr`` annotations at definition time. The kernels
+        are never called without Triton.
+        """
+
+        @staticmethod
+        def jit(fn):
+            return fn
+
+        def __getattr__(self, name):
+            return _TritonStub
+
+    triton = _TritonStub()  # type: ignore[assignment]
+    tl = _TritonStub()  # type: ignore[assignment]
+
+__all__ = ["TritonRMSNorm2dFunc", "rms_norm_2d", "HAS_TRITON"]
 
 
 @triton.jit
@@ -121,7 +153,7 @@ class TritonRMSNorm2dFunc(torch.autograd.Function):
         # reshape input data into 2D tensor
         x_arg = x.reshape(x.shape[0], x.shape[1], -1)
         M, C, N = x_arg.shape
-        rrms = torch.empty((M, N), dtype=torch.float32, device="cuda")
+        rrms = torch.empty((M, N), dtype=torch.float32, device=x.device)
         # Less than 64KB per feature: enqueue fused kernel
         BLOCK_SIZE = 256
         num_blocks = triton.cdiv(N, BLOCK_SIZE)
@@ -189,3 +221,24 @@ class TritonRMSNorm2dFunc(torch.autograd.Function):
         dw = _dw.sum(dim=0)
         db = _db.sum(dim=0)
         return dx, dw, db, None
+
+
+def _rms_norm_2d_torch(x, weight, bias, eps):
+    """RMSNorm over the channel dimension of an NCHW tensor, in plain PyTorch.
+
+    Mirrors the Triton kernel: normalise by the root-mean-square across
+    channels, then apply the per-channel affine transform.
+    """
+    dtype = x.dtype
+    x_f32 = x.float()
+    rrms = torch.rsqrt(x_f32.pow(2).mean(dim=1, keepdim=True) + eps)
+    out = x_f32 * rrms
+    out = out * weight.view(1, -1, 1, 1).float() + bias.view(1, -1, 1, 1).float()
+    return out.to(dtype)
+
+
+def rms_norm_2d(x, weight, bias, eps):
+    """Dispatch to the fused Triton kernel on CUDA, PyTorch elsewhere."""
+    if HAS_TRITON and x.is_cuda:
+        return TritonRMSNorm2dFunc.apply(x, weight, bias, eps)
+    return _rms_norm_2d_torch(x, weight, bias, eps)

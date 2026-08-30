@@ -408,10 +408,14 @@ def results_to_coco_anns(results, image_id, ann_id_start):
 @torch.inference_mode()
 def run_labeling(args):
     """Main labeling loop."""
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    from sam3.device import describe_device, get_device, synchronize
+
+    device = get_device(getattr(args, "device", None))
+    print(describe_device(device))
     if device == "cpu":
-        print("WARNING: No CUDA GPU detected. Inference will be very slow.")
-        print("  TRT engines require a CUDA GPU. Falling back to PyTorch CPU.")
+        print("WARNING: No GPU detected. Inference will be very slow.")
+    elif device == "mps":
+        print("  TRT engines require a CUDA GPU; running the PyTorch backbone on MPS.")
 
     images = find_images(args.images_dir)
     print(f"Found {len(images)} images to label")
@@ -476,8 +480,7 @@ def run_labeling(args):
     dummy = Image.new("RGB", (args.imgsz, args.imgsz))
     state = predictor.set_image(dummy)
     predictor.predict(state, confidence_threshold=0.5)
-    if device == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
 
     # Setup output directory
     output_dir = Path(args.output_dir) if args.output_dir else None

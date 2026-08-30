@@ -17,7 +17,27 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import torch
 import torch.utils.data
 import torchvision
-from decord import cpu, VideoReader
+def _decord_video_reader(video_path):
+    """Open a video with decord, imported on demand.
+
+    This module is reachable from the *inference* import chain
+    (model_builder → sam1_task_predictor → sam3_tracker_base → collator), so a
+    module-level `from decord import ...` made `import sam3.model_builder` fail
+    outright wherever decord is unavailable — every Apple Silicon Mac, since
+    decord ships no arm64 wheel and does not build from source there. Only this
+    dataset's .mp4 branch actually needs it.
+    """
+    try:
+        from decord import cpu, VideoReader
+    except ImportError as exc:
+        raise ImportError(
+            "Reading video frames in Sam3ImageDataset requires decord, which "
+            "has no Apple Silicon build. Extract frames to JPEGs first "
+            "(ffmpeg -i video.mp4 -q:v 2 frames/%05d.jpg) and point the "
+            "dataset at those instead."
+        ) from exc
+
+    return VideoReader(video_path, ctx=cpu(0))
 from iopath.common.file_io import g_pathmgr
 from PIL import Image as PILImage
 from PIL.Image import DecompressionBombError
@@ -203,7 +223,7 @@ class CustomCocoDetectionAPI(VisionDataset):
                 if ".mp4" in path and path[-4:] == ".mp4":
                     # Going to load a video frame
                     video_path, frame = path.split("@")
-                    video = VideoReader(video_path, ctx=cpu(0))
+                    video = _decord_video_reader(video_path)
                     # Convert to PIL image
                     all_images.append(
                         (

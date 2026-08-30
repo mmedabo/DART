@@ -8,10 +8,26 @@ from typing import Tuple, Type
 
 import torch
 import torch.nn.functional as F
+from sam3.device import get_device, normalize_device
 from sam3.sam.rope import apply_rotary_enc, apply_rotary_enc_real, compute_axial_cis
 from torch import nn, Tensor
 
 from .common import MLPBlock
+
+
+def _enable_sdp_backends() -> None:
+    """Let the SDPA dispatcher pick any available kernel.
+
+    ``torch.backends.cuda.enable_*_sdp`` only exists to toggle CUDA kernels;
+    calling it on a machine with no CUDA build raises. MPS has a single fused
+    SDPA implementation with nothing to select, so there is simply nothing to do
+    there — `F.scaled_dot_product_attention` already dispatches correctly.
+    """
+    if not torch.cuda.is_available():
+        return
+    torch.backends.cuda.enable_flash_sdp(True)
+    torch.backends.cuda.enable_math_sdp(True)
+    torch.backends.cuda.enable_mem_efficient_sdp(True)
 
 
 class TwoWayTransformer(nn.Module):
@@ -253,9 +269,7 @@ class Attention(nn.Module):
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
             ).transpose(1, 2)
         else:
-            torch.backends.cuda.enable_flash_sdp(True)
-            torch.backends.cuda.enable_math_sdp(True)
-            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            _enable_sdp_backends()
             out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
 
         out = self._recombine_heads(out)
@@ -283,7 +297,9 @@ class RoPEAttention(Attention):
         self.compute_cis = partial(
             compute_axial_cis, dim=self.internal_dim // self.num_heads, theta=rope_theta
         )
-        device = torch.device("cuda") if torch.cuda.is_available() else None
+        # RoPE tables are built on the accelerator when there is one so they
+        # do not have to be copied on every forward.
+        device = normalize_device(get_device())
         self.freqs_cis = self.compute_cis(
             end_x=feat_sizes[0], end_y=feat_sizes[1], device=device
         )
@@ -348,9 +364,7 @@ class RoPEAttention(Attention):
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
             ).transpose(1, 2)
         else:
-            torch.backends.cuda.enable_flash_sdp(True)
-            torch.backends.cuda.enable_math_sdp(True)
-            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            _enable_sdp_backends()
             out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
 
         out = self._recombine_heads(out)
