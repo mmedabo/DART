@@ -70,6 +70,9 @@ pip install -e .
 
 # 4. Verify the environment (checks arm64, MPS, and every fallback)
 python scripts/check_mac_env.py --run-smoke-test
+
+# 5. Optional: exercise the full model on MPS with no checkpoint needed
+python scripts/validate_mac_port.py --imgsz 224
 ```
 
 Then run detection — no engine building, no export step:
@@ -109,7 +112,7 @@ pip install -e .
 
 | File | Description | How to get |
 |------|-------------|------------|
-| `sam3.pt` | SAM3 checkpoint | Auto-downloads from HuggingFace on first run |
+| `sam3.pt` | SAM3 checkpoint | Auto-downloads from HuggingFace on first run. `facebook/sam3` is **gated**: accept the terms on the model page and `hf auth login`, or you will get a 403 `GatedRepoError`. |
 | Student weights | Distilled backbones (RepViT, TinyViT, EfficientViT) | [HuggingFace](https://huggingface.co/mehmetkeremturkcan/DART) |
 | `x.jpg` | Test image | Any image |
 | `input.mp4` | Test video | Any video |
@@ -139,12 +142,44 @@ device, prints a note for any CUDA-only flag you passed, and falls back to the
 sequential path. Constructing a CUDA-only class directly raises an error that
 names the feature and the alternative rather than failing inside a kernel launch.
 
-**Performance.** The pipelined CUDA path overlaps the backbone with enc-dec, so
-its per-frame cost is `max(backbone, enc_dec)`. The sequential path costs
-`backbone + enc_dec + postprocess`. Expect that structural difference on top of
-the raw hardware gap; at 1008px the ViT-H backbone dominates, so prefer a
-smaller `--imgsz` (must be divisible by 14 — e.g. 672 or 504) or one of the
-distilled student backbones for interactive use.
+### Measured performance
+
+Single image, ViT-H, 3 classes, `--fast --detection-only`, on an M-series
+MacBook Air (fanless):
+
+| Resolution | Device | Backbone | Predict | Total |
+|-----------:|--------|---------:|--------:|------:|
+| 672px | MPS | 492 ms | 194 ms | **687 ms** (~1.5 FPS) |
+| 672px | CPU | 1995 ms | 474 ms | 2469 ms |
+
+MPS is **3.6× faster than CPU** at this resolution. Two caveats worth knowing:
+
+* **The GPU only pays off once there is enough work.** At 224px the same
+  comparison puts MPS *behind* the CPU — kernel-launch overhead dominates when
+  the tensors are small. Judge throughput at the resolution you actually intend
+  to run.
+* **Structural gap to CUDA.** The pipelined CUDA path overlaps the backbone with
+  enc-dec, so its per-frame cost is `max(backbone, enc_dec)`. The sequential
+  path costs `backbone + enc_dec + postprocess`. Expect that on top of the raw
+  hardware difference.
+
+At 1008px the ViT-H backbone dominates, so prefer a smaller `--imgsz` (must be
+divisible by 14 — e.g. 672 or 504) or one of the distilled student backbones for
+interactive use.
+
+### Accuracy on MPS
+
+float16 autocast on Metal matches the CPU float32 reference. On the same image
+and weights, MPS and CPU detections agree to within **1 pixel of box coordinates
+and 0.001 of score** across every detection. Backbone features over the full
+841M-parameter model agree to within 0.01% of their mean magnitude.
+
+You can reproduce both checks yourself — the second needs no checkpoint, so it
+works even without access to the gated `facebook/sam3` repo:
+
+```bash
+python scripts/validate_mac_port.py --imgsz 224
+```
 
 **Choosing a device explicitly:**
 
@@ -833,6 +868,7 @@ python scripts/bisect_blocks_fp32.py --onnx backbone.onnx --checkpoint sam3.pt
 | `demo_video.py` | Video inference with pipelining + tracking |
 | `demo_efficientsam3.py` | EfficientSAM3 demo with lightweight backbones |
 | `scripts/check_mac_env.py` | Verify an Apple Silicon setup (arm64, MPS, fallbacks) |
+| `scripts/validate_mac_port.py` | Exercise the full model on MPS vs CPU (no checkpoint required) |
 
 ### Export and build
 
@@ -889,6 +925,21 @@ None of these have macOS builds, and DART does not require any of them — every
 call site has a fallback. If you see one of these as a hard import error,
 something is importing the module directly; run `python scripts/check_mac_env.py`
 and open an issue with its output.
+
+### `GatedRepoError` / 403 downloading the checkpoint
+
+```
+Cannot access gated repo for url https://huggingface.co/facebook/sam3/...
+Access to model facebook/sam3 is restricted and you are not in the authorized list.
+```
+
+`facebook/sam3` is gated by Meta, and being logged in is not the same as being
+authorized. Visit https://huggingface.co/facebook/sam3, request access, and wait
+for approval. Then `hf auth login` if you have not already.
+
+Nothing in DART can work around this. Meanwhile,
+`python scripts/validate_mac_port.py` exercises the full model with random
+weights and needs no checkpoint, so you can verify your setup while waiting.
 
 ### macOS: MPS is not being used
 
